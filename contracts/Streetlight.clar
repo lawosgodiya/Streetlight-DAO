@@ -11,6 +11,11 @@
 (define-constant ERR_INSUFFICIENT_REPUTATION (err u109))
 (define-constant ERR_INVALID_REPUTATION_ACTION (err u110))
 (define-constant ERR_REPUTATION_COOLDOWN (err u111))
+(define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u112))
+(define-constant ERR_DELEGATE_NOT_FOUND (err u113))
+(define-constant ERR_DELEGATION_CIRCULAR (err u114))
+(define-constant ERR_DELEGATION_LIMIT_EXCEEDED (err u115))
+(define-constant ERR_DELEGATE_INSUFFICIENT_REPUTATION (err u116))
 
 (define-data-var proposal-counter uint u0)
 (define-data-var treasury-balance uint u0)
@@ -18,6 +23,9 @@
 (define-data-var voting-duration uint u1008)
 (define-data-var reputation-multiplier-enabled bool true)
 (define-data-var max-reputation-multiplier uint u300)
+(define-data-var max-delegations-per-delegate uint u100)
+(define-data-var delegation-enabled bool true)
+(define-data-var minimum-delegate-reputation uint u1000)
 
 (define-map proposals
   uint
@@ -75,6 +83,35 @@
     voting-multiplier: uint,
     proposal-threshold: uint,
     special-privileges: bool
+  }
+)
+
+(define-map delegations
+  principal
+  {
+    delegate: principal,
+    amount: uint,
+    delegation-block: uint,
+    active: bool
+  }
+)
+
+(define-map delegate-info
+  principal
+  {
+    total-delegated-power: uint,
+    delegation-count: uint,
+    is-delegate: bool,
+    delegate-since-block: uint
+  }
+)
+
+(define-map delegate-votes
+  { proposal-id: uint, delegate: principal }
+  { 
+    vote: bool, 
+    delegated-power-used: uint,
+    vote-block: uint
   }
 )
 
@@ -390,6 +427,26 @@
   (ok true)
 )
 
+(define-private (check-delegation-circular (delegator principal) (delegate principal))
+  (let
+    (
+      (delegate-delegation (map-get? delegations delegate))
+    )
+    (if (is-some delegate-delegation)
+      (let
+        (
+          (delegate-to (get delegate (unwrap-panic delegate-delegation)))
+        )
+        (if (is-eq delegate-to delegator)
+          ERR_DELEGATION_CIRCULAR
+          (ok true)
+        )
+      )
+      (ok true)
+    )
+  )
+)
+
 (define-private (calculate-reputation-level (reputation-score uint))
   (if (>= reputation-score u6000) u5
     (if (>= reputation-score u3000) u4
@@ -432,6 +489,145 @@
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
     (asserts! (and (>= new-max u100) (<= new-max u500)) ERR_INVALID_AMOUNT)
     (var-set max-reputation-multiplier new-max)
+    (ok true)
+  )
+)
+
+(define-public (delegate-voting-power (delegate principal) (amount uint))
+  (let
+    (
+      (delegator-power (default-to u0 (map-get? member-voting-power tx-sender)))
+      (delegator-reputation (map-get? member-reputation tx-sender))
+      (delegate-reputation (map-get? member-reputation delegate))
+      (existing-delegation (map-get? delegations tx-sender))
+      (delegate-data (default-to 
+        { total-delegated-power: u0, delegation-count: u0, is-delegate: false, delegate-since-block: u0 }
+        (map-get? delegate-info delegate)))
+      (current-block stacks-block-height)
+    )
+    (asserts! (var-get delegation-enabled) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq tx-sender delegate)) ERR_CANNOT_DELEGATE_TO_SELF)
+    (asserts! (> delegator-power u0) ERR_UNAUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= amount delegator-power) ERR_INSUFFICIENT_FUNDS)
+    (asserts! (is-some delegate-reputation) ERR_DELEGATE_NOT_FOUND)
+    (asserts! (>= (get reputation-score (unwrap-panic delegate-reputation)) (var-get minimum-delegate-reputation)) ERR_DELEGATE_INSUFFICIENT_REPUTATION)
+    (asserts! (< (get delegation-count delegate-data) (var-get max-delegations-per-delegate)) ERR_DELEGATION_LIMIT_EXCEEDED)
+    (asserts! (is-none existing-delegation) ERR_ALREADY_VOTED)
+    (try! (check-delegation-circular tx-sender delegate))
+    
+    (map-set delegations tx-sender
+      {
+        delegate: delegate,
+        amount: amount,
+        delegation-block: current-block,
+        active: true
+      }
+    )
+    
+    (map-set delegate-info delegate
+      {
+        total-delegated-power: (+ (get total-delegated-power delegate-data) amount),
+        delegation-count: (+ (get delegation-count delegate-data) u1),
+        is-delegate: true,
+        delegate-since-block: (if (get is-delegate delegate-data) 
+          (get delegate-since-block delegate-data) 
+          current-block)
+      }
+    )
+    
+    (unwrap-panic (update-member-reputation tx-sender "delegation-created" u3))
+    (unwrap-panic (update-member-reputation delegate "delegation-received" u5))
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation)
+  (let
+    (
+      (delegation-data (unwrap! (map-get? delegations tx-sender) ERR_DELEGATE_NOT_FOUND))
+      (delegate (get delegate delegation-data))
+      (amount (get amount delegation-data))
+      (delegate-data (unwrap! (map-get? delegate-info delegate) ERR_DELEGATE_NOT_FOUND))
+    )
+    (asserts! (get active delegation-data) ERR_DELEGATE_NOT_FOUND)
+    
+    (map-set delegations tx-sender (merge delegation-data { active: false }))
+    
+    (map-set delegate-info delegate
+      {
+        total-delegated-power: (- (get total-delegated-power delegate-data) amount),
+        delegation-count: (- (get delegation-count delegate-data) u1),
+        is-delegate: (> (get delegation-count delegate-data) u1),
+        delegate-since-block: (get delegate-since-block delegate-data)
+      }
+    )
+    
+    (unwrap-panic (update-member-reputation tx-sender "delegation-revoked" u2))
+    (ok true)
+  )
+)
+
+(define-public (vote-as-delegate (proposal-id uint) (support bool))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+      (current-block stacks-block-height)
+      (delegate-data (unwrap! (map-get? delegate-info tx-sender) ERR_UNAUTHORIZED))
+      (delegated-power (get total-delegated-power delegate-data))
+      (own-power (default-to u0 (map-get? member-voting-power tx-sender)))
+      (reputation-multiplier (get-reputation-voting-multiplier tx-sender))
+      (total-voting-power (+ own-power (if (var-get reputation-multiplier-enabled)
+        (/ (* delegated-power reputation-multiplier) u100)
+        delegated-power)))
+      (existing-vote (map-get? votes { proposal-id: proposal-id, voter: tx-sender }))
+      (existing-delegate-vote (map-get? delegate-votes { proposal-id: proposal-id, delegate: tx-sender }))
+    )
+    (asserts! (get is-delegate delegate-data) ERR_UNAUTHORIZED)
+    (asserts! (> delegated-power u0) ERR_UNAUTHORIZED)
+    (asserts! (<= current-block (get end-block proposal)) ERR_PROPOSAL_EXPIRED)
+    (asserts! (is-none existing-vote) ERR_ALREADY_VOTED)
+    (asserts! (is-none existing-delegate-vote) ERR_ALREADY_VOTED)
+    
+    (map-set delegate-votes { proposal-id: proposal-id, delegate: tx-sender }
+      {
+        vote: support,
+        delegated-power-used: delegated-power,
+        vote-block: current-block
+      }
+    )
+    
+    (let
+      (
+        (updated-proposal 
+          (if support
+            (merge proposal { votes-for: (+ (get votes-for proposal) total-voting-power) })
+            (merge proposal { votes-against: (+ (get votes-against proposal) total-voting-power) })
+          )
+        )
+      )
+      (map-set proposals proposal-id updated-proposal)
+      (unwrap-panic (update-member-reputation tx-sender "delegate-vote-cast" u8))
+      (ok true)
+    )
+  )
+)
+
+(define-public (toggle-delegation-system)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (var-set delegation-enabled (not (var-get delegation-enabled)))
+    (ok (var-get delegation-enabled))
+  )
+)
+
+(define-public (update-delegation-limits (max-delegations uint) (min-reputation uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> max-delegations u0) ERR_INVALID_AMOUNT)
+    (asserts! (> min-reputation u0) ERR_INVALID_AMOUNT)
+    (var-set max-delegations-per-delegate max-delegations)
+    (var-set minimum-delegate-reputation min-reputation)
     (ok true)
   )
 )
@@ -587,3 +783,48 @@
     total-levels: u5
   })
 )
+
+(define-read-only (get-delegation (delegator principal))
+  (map-get? delegations delegator)
+)
+
+(define-read-only (get-delegate-info (delegate principal))
+  (map-get? delegate-info delegate)
+)
+
+(define-read-only (get-delegate-vote (proposal-id uint) (delegate principal))
+  (map-get? delegate-votes { proposal-id: proposal-id, delegate: delegate })
+)
+
+(define-read-only (get-delegation-system-status)
+  (ok {
+    delegation-enabled: (var-get delegation-enabled),
+    max-delegations-per-delegate: (var-get max-delegations-per-delegate),
+    minimum-delegate-reputation: (var-get minimum-delegate-reputation)
+  })
+)
+
+(define-read-only (get-effective-voting-power (member principal))
+  (let
+    (
+      (own-power (default-to u0 (map-get? member-voting-power member)))
+      (delegate-data (map-get? delegate-info member))
+      (delegated-power (if (is-some delegate-data) 
+        (get total-delegated-power (unwrap-panic delegate-data)) 
+        u0))
+      (reputation-multiplier (get-reputation-voting-multiplier member))
+    )
+    (ok {
+      own-voting-power: own-power,
+      delegated-power: delegated-power,
+      reputation-multiplier: reputation-multiplier,
+      total-effective-power: (+ own-power (if (var-get reputation-multiplier-enabled)
+        (/ (* delegated-power reputation-multiplier) u100)
+        delegated-power))
+    })
+  )
+)
+
+
+
+
